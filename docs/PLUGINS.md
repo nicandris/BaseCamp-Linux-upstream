@@ -8,11 +8,13 @@ Everest Max, or run background services.
 
 ## Table of Contents
 
+0. [What Changes in 4.0](#what-changes-in-40)
 1. [Quick Start](#quick-start)
 2. [Plugin Structure](#plugin-structure)
 3. [Manifest (plugin.json)](#manifest)
 4. [Plugin Types](#plugin-types)
    - [Panel Plugin](#panel-plugin)
+   - [Plugin Pages (the window)](#plugin-pages)
    - [Action Plugin](#action-plugin)
    - [Service Plugin](#service-plugin)
    - [Combined Plugins](#combined-plugins)
@@ -22,6 +24,7 @@ Everest Max, or run background services.
    - [GUI (Panels, Timers)](#gui-panels-timers)
    - [Device Access](#device-access)
    - [DisplayPad Integration](#displaypad-integration)
+   - [Everest Max D1-D4 keys](#everest-max-d1-d4-keys)
    - [Action Registration](#action-registration)
 6. [UI Styling](#ui-styling)
 7. [Thread Safety](#thread-safety)
@@ -32,6 +35,62 @@ Everest Max, or run background services.
     - [Notification Sound (Action)](#example-notification-sound)
     - [LED API Server (Service)](#example-led-api-server)
     - [Now Playing (Panel + Service + Action + DisplayPad)](#example-now-playing)
+
+---
+
+## What Changes in 4.0
+
+Version 4.0 moves the application's logic out of the CustomTkinter windows
+into a UI-free `core/` package, so that other interfaces (a web UI, a Windows
+port) can use it later. For plugin authors this is almost invisible.
+
+**Unchanged:**
+
+- The plugin folder, `plugin.json` and the `Plugin(ctx)` constructor.
+- Every `PluginContext` method and its behaviour (translations, config,
+  `schedule`, `get_displaypad()`, `push_displaypad_image`,
+  `register_action_type`, ...). `from shared.plugin_api import PluginContext`
+  stays the public import.
+- **Service plugins and action plugins work as before.** Services are started
+  after the window is up, action handlers run in daemon threads, page-bound
+  services still follow the DisplayPad page.
+- `from shared.plugins import PluginManager` still works; the code now lives
+  in `core/plugins.py` and `shared/plugins.py` re-exports it.
+
+**Panels and pages.** `create_panel()` returns a `CTkFrame`, which only the
+classic interface can show. For the window (the default since 4.0) a plugin
+describes a [page](#plugin-pages) instead: `page()` returns a list of blocks
+(text, switches, sliders, fields, buttons, pictures) and the window draws
+them with its own controls. A plugin can have both; each interface shows the
+one it can. Write the logic of such a plugin as a service or action plugin
+and keep the panel and the page thin views of it. A plugin
+that needs no widgets should not import `customtkinter` at all; today it is
+harmless, but it ties the plugin to that toolkit.
+
+**Fixed in 4.0:** disabling or reloading a plugin now removes the action types
+it registered by plugin id. Before, they were matched by the handler's bound
+instance, so an action registered with a lambda or a plain function survived
+a disable and stayed in the button editor. Nothing to change in your plugin;
+if you worked around it, you can stop.
+
+**Everest Max D-keys.** `ctx.push_keyboard_dbutton_image()` works as soon as
+the keyboard is plugged in, whether or not its screen has been opened. A
+plugin action type assigned to a D-key does nothing in the keyboard's button
+daemon (a separate process that cannot reach your handler); before 4.0 the
+daemon ran the key's value as a shell command instead. Plugin action types
+keep working on the DisplayPad and the MacroPad.
+
+**Timers.** `ctx.schedule()` and `ctx.schedule_repeat()` run on the core's
+scheduler, which under the current interface is still the window's main
+thread, so callbacks may touch widgets as before. Cancelling a repeat from
+inside its own callback now works.
+
+**Core services.** The core has services with events and commands
+(`displaypad.*`, `makalu.*`, `macros.*`, `plugins.*`, ...). They are not part
+of the plugin API yet: `PluginContext` does not hand them out, and names and
+payloads may still change before they are declared stable. Build on
+`PluginContext`; this guide will say here when a service or event becomes
+something a plugin may rely on.
 
 ---
 
@@ -181,6 +240,89 @@ class Plugin:
 The `parent` argument is the app's panel area (a `CTkFrame`). Your frame will
 be shown/hidden automatically when the user clicks the switcher button.
 
+### Plugin Pages
+
+A plugin's own page in the window, under **Settings > Plugins** when the
+plugin is selected. No toolkit: the plugin says *what* is on the page as a
+list of blocks (plain dicts), the window draws them with its own controls,
+and hands changes back. The classic interface keeps `create_panel()`.
+
+```python
+class Plugin:
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.cfg = ctx.load_plugin_config("my_lights") or {"on": True, "level": 60}
+
+    def page(self):
+        """The whole page, asked whenever the window shows it or you call
+        ctx.refresh_page(). Return quickly (it is waited for 2 s at most)."""
+        return [
+            {"type": "status", "text": "Bridge connected", "tone": "ok"},
+            {"type": "section", "title": "Kitchen", "blocks": [
+                {"type": "toggle", "key": "on", "label": "On", "value": self.cfg["on"]},
+                {"type": "slider", "key": "level", "label": "Brightness",
+                 "value": self.cfg["level"], "min": 0, "max": 100, "unit": "%"},
+            ]},
+            {"type": "button", "key": "pair", "label": "Pair the bridge", "style": "primary"},
+        ]
+
+    def on_page(self, key, value):
+        """A control changed (value) or a button was pressed (value None).
+        Return a text to show it as a short message, or None."""
+        if key == "pair":
+            threading.Thread(target=self._pair, daemon=True).start()
+            return "Press the button on the bridge"
+        self.cfg[key] = value
+        self.ctx.save_plugin_config("my_lights", self.cfg)
+```
+
+After `on_page()` returns, the window asks `page()` again by itself. When
+something changes on your side (a status, a value from a device, a new cover
+picture), call `ctx.refresh_page("<your plugin id>")`; it is cheap, and the
+window only asks while your page is open. With the same blocks in the same
+order the window puts the new values in place, so a field someone is typing
+in or a slider being dragged keeps what is in it; a page with other blocks
+or keys is drawn anew.
+
+**Blocks.** Every block is a dict with a `"type"`. Controls also need a
+`"key"` (unique on the page, it comes back in `on_page`) and usually a
+`"label"`; they may have `"hint"` (a line under them) and `"disabled": True`.
+
+| type | fields | `on_page` value |
+|---|---|---|
+| `heading` | `text` | |
+| `text` | `text`, `tone` | |
+| `status` | `text`, `tone` (a coloured dot) | |
+| `progress` | `value` 0 to 1, `text` | |
+| `image` | `image` (a PIL image), or `path` (a file), or `src` (an image data URL); `alt`, `size` (px, up to 320) | |
+| `divider` | | |
+| `field` | `value`, `kind` (`text`, `password`, `number` with `min`, `max`, `step`), `placeholder` | str, or a number for `number` |
+| `textarea` | `value`, `rows`, `placeholder` | str |
+| `toggle` | `value` (bool) | bool |
+| `slider` | `value`, `min`, `max`, `step`, `unit` | number |
+| `select` | `value`, `options` (`[{"value", "label"}]` or plain strings) | one of the option values |
+| `color` | `value` (`#rrggbb`) | `#rrggbb` |
+| `button` | `style` (`primary`, `danger`), `confirm` (a question asked first) | None |
+| `section` | `title`, `blocks` (a card around them) | |
+| `row` | `blocks` (side by side, wrapping) | |
+
+`tone` is one of `muted`, `ok`, `warn`, `err`, `info`. Fields and text areas
+send when they lose focus or on Enter; a slider when it is let go.
+
+**What the window checks.** It draws only these types and puts every text
+into the page as text (no HTML). Long texts are cut, numbers are put into
+their `min`..`max`, a value that is not one of a select's options or not a
+colour is refused before `on_page()` sees it, and at most 400 blocks nested
+4 deep are shown. Pictures are scaled down to 320 px. What was left out is
+listed under the page as notes for you. If `page()` raises or takes longer
+than 2 s, the page shows the error and a button to try again; an `on_page()`
+that takes longer goes on in the background (call `ctx.refresh_page()` when
+it is done). Both run on a thread of their own, like action handlers, so the
+[thread safety](#thread-safety) rules apply.
+
+A phone with the whole menu (Settings > Remote access) can use plugin pages
+too; a phone with the pads only cannot.
+
 ### Action Plugin
 
 Registers new button action types that appear in the DisplayPad (K1-K12) and
@@ -205,6 +347,45 @@ class Plugin:
 After registration, "Play Sound" appears in the type dropdown. The user can
 type a sound file path in the action field. When they press the button, your
 `on_press` handler runs.
+
+#### A key form from lists (`form=`), old types (`legacy=`), failed keys
+
+`register_action_type(..., form=fn, legacy=False)` lets the key form draw linked
+dropdowns, a slider and a colour field instead of a text box. Ask
+`getattr(ctx, "api_forms", 0) >= 1` first: an older app does not know the
+keywords (register the type with `value_options=` there).
+
+`fn()` returns a spec, or `None` (no form). It must answer from memory and never
+from the network: it runs each time the key form opens. Keep a last-known list
+and refresh it in the background.
+
+```python
+{"v": 1,
+ "fields": [{"id": "target", "kind": "select", "label": "Light or room", "required": True,
+             "options": [{"value": "group:1", "label": "Living room", "group": "Rooms"}]},
+            {"id": "level", "kind": "range", "label": "Brightness", "min": 1, "max": 100,
+             "default": 50, "show_when": {"op": ["bri"]}}],
+ "notice": "text under the fields", "tone": ""}      # tone: "", "warn", "err"
+```
+
+| Item | Rule |
+|---|---|
+| Field `kind` | `select`, `range`, `color`, `text`; `id` matches `^[a-z][a-z0-9_]{0,23}$`, unique |
+| Limits | 12 fields, 1000 options per field and 4000 over the whole form, texts cut at 200 characters |
+| `when` (on an option) | `{field_id: [values]}`: the option is listed only when every named earlier field holds one of the values |
+| `show_when` (on a field) | same rule, the field is shown only then |
+| Value | the key stores one JSON string: `{"v":1, <id>: <value of each shown field>, "labels": {<select id>: <chosen label>}}`; a range is an integer, a colour `#RRGGBB` |
+| Missing option | a stored value that is no longer offered is shown as "<label> (not found)" and kept until the user picks another |
+
+Everything in the spec is shown as text, never as markup. The labels are yours,
+in the user's language.
+
+`legacy=True` hides a type from the action menu except on a key that already has
+it; its handler keeps running. Use it for the old types a new one replaces.
+
+A handler says that the key failed by raising `core.plugins.KeyActionError(reason)`
+or by returning a short string: the key flashes red. Any other exception is
+logged and flashes the key too. Returning `None` means all went well.
 
 **Important:** The handler runs in a background thread, not the GUI thread.
 If you need to update the GUI from the handler, use `ctx.schedule()`.
@@ -326,6 +507,9 @@ ctx.schedule(1000, lambda: print("1 second later"))
 # Schedule a repeating callback (returns a cancel function)
 cancel = ctx.schedule_repeat(5000, my_update_function)
 # Later: cancel() to stop
+
+# Your page in the window should be asked again (see Plugin Pages)
+ctx.refresh_page("my_id")
 ```
 
 **All GUI updates must happen on the main thread.** If your code runs in a
@@ -403,6 +587,24 @@ had been given to something else entirely (#69). The panel now keeps every
 frame it is handed out of what it stores, and the key keeps the icon it was
 given.
 
+**Write such a frame file to `FRAME_DIR`, not to the config directory.** A
+widget that redraws every second writes a file every second, so from 3.2.3 on
+the app gives frames a directory in `$XDG_RUNTIME_DIR`, which is memory
+(#105). Name the file `dp_<plugin>_p<page>_k<key>.png`, which is how the panel
+tells a frame from an icon, and fall back for an application older than 3.2.3:
+
+```python
+def _frame_dir():
+    try:
+        from shared.config import FRAME_DIR       # BaseCamp 3.2.3 and later
+        return FRAME_DIR
+    except ImportError:
+        from shared.config import CONFIG_DIR
+        return CONFIG_DIR
+
+path = os.path.join(_frame_dir(), f"dp_myplugin_p{page}_k{key}.png")
+```
+
 **Tips:**
 - Only re-upload when content actually changes (not every poll cycle) --
   each upload takes ~200ms of USB time
@@ -426,16 +628,18 @@ DisplayPad action config. Your plugin can read the config to find which button
 it should render the widget on:
 
 ```python
-from shared.config import _load_displaypad_actions
-
 def _find_my_button(self):
     """Find which DisplayPad button has our action type assigned."""
-    actions = _load_displaypad_actions()
+    actions = self.ctx.get_displaypad_actions()   # the page on the pad now
     for i, act in enumerate(actions):
         if act.get("type") == "my_action_type_id":
             return i
-    return None  # not assigned to any button
+    return None  # not assigned to any button on this page
 ```
+
+Ask the context, not `shared.config._load_displaypad_actions()`: that one
+answers for the main page unless given a page, so a widget assigned on any
+other page was never found (#82).
 
 This way the user controls where the widget appears by assigning the action
 type in the DisplayPad settings, and the plugin automatically renders there.
@@ -446,6 +650,75 @@ When a plugin action type is assigned to a button and no image is set, the
 DisplayPad panel automatically shows a small preview tile with the action
 label and a blue border. This lets users see at a glance which buttons have
 plugin actions assigned.
+
+**One picture over several keys (4.1.0):**
+
+When your action type sits on keys that form a rectangle of the 6 x 2 grid
+(two keys or more), you can draw one picture over all of them, the gaps
+between the keys included. Now Playing does this for its cover.
+
+```python
+keys = [0, 1, 6, 7]                                  # a 2x2 block
+size = self.ctx.displaypad_area_size(keys)           # (w, h), or None if not a block
+if size:
+    img = Image.new("RGB", size, (20, 20, 40))
+    for (x, y, w, h) in self.ctx.displaypad_area_windows(keys):
+        pass                                         # each key's window in img: put text inside these
+    self.ctx.push_displaypad_area(keys, img)         # True when taken
+# later: self.ctx.clear_displaypad_area(keys)        # the keys show their own pictures again
+```
+
+The picture runs 12 px past the outer keys, since the keys are lenses that
+show a little of the panel around them; the gaps between keys are hidden
+behind the pad's frame, so readable text belongs inside the windows. Only
+what changed since the last picture is sent, so redrawing a small part (a
+scrolling title, a progress bar) is cheap. The area covers the keys until
+the page changes or you clear it; after a page upload it is sent again by
+itself. Not on a pad turned by 90 or 270 degrees (`push_displaypad_area`
+returns False).
+
+### Virtual pads (optional)
+
+Since 4.0 a user can put your action type on a key of a virtual pad, and your
+handler runs when it is pressed, as on the DisplayPad. Your service (`start()`
+and `stop()`) runs while the DisplayPad's current page or the current page of
+any virtual pad has one of your keys. Nothing changes for a plugin written for
+the DisplayPad. To draw on those keys too:
+
+```python
+for k in ctx.get_vpad_keys("my_action"):     # [{"pad": id, "page": 0, "key": 3}]
+    ctx.push_vpad_image(k["pad"], k["key"], img)
+```
+
+**`ctx.get_vpad_keys(type_id)`** lists the keys that show your type now
+(only the page each pad shows). **`ctx.push_vpad_image(pad, key, pil_image)`**
+puts a picture (any size, shown scaled in the tile) on one of them and returns
+`True` when it was taken, `False` for a key that is not shown or not yours.
+Thread-safe. At most 5 pictures a second per key reach the tile, the newest
+wins; call it when the content changes, not on a timer. Check
+`hasattr(ctx, "get_vpad_keys")` if the plugin must also run on older versions.
+
+### Everest Max D1-D4 keys
+
+```python
+ctx.push_keyboard_dbutton_image(0, cover)   # D1, a PIL Image of any size
+```
+
+**`ctx.push_keyboard_dbutton_image(button, pil_image)`** puts a picture on one
+of the four keys above the Everest Max numpad (button 0-3 for D1-D4). It is
+thread-safe and returns at once: `True` if the picture was taken, `False` when
+no Everest Max is connected or the button is out of range.
+
+These keys are not a screen. They keep their picture in the keyboard's flash,
+so every new picture is an erase and a rewrite, takes 45 to 60 seconds, and
+pauses Monitor Mode while it runs (it starts again afterwards if it was
+running). Base Camp for Windows does the same for its Spotify covers. So:
+
+- push when the content changes, a new track say, never on a timer
+- a picture the key already shows is not written again, and while an upload
+  runs only the latest picture per key is kept, so pushing the same thing
+  twice costs nothing
+- it is not for animation or anything live
 
 ### Action Registration
 
@@ -587,7 +860,7 @@ To test your plugin module standalone:
 ```python
 python3 -c "
 import sys; sys.path.insert(0, '/path/to/mountain-time-sync')
-from shared.plugins import PluginManager
+from core.plugins import PluginManager      # shared.plugins re-exports it
 from shared.plugin_api import PluginContext
 
 pm = PluginManager()

@@ -1,11 +1,7 @@
 """Plugin Manager panel -- view, enable, disable, install plugins."""
-import json
 import os
 import shutil
 import threading
-import urllib.request
-import zipfile
-import tempfile
 import customtkinter as ctk
 import shared.ui as UI
 from PIL import Image
@@ -15,9 +11,10 @@ from shared.ui_helpers import (BG, BG2, BG3, FG, FG2, BLUE, GRN, RED, YLW,
 from shared.ui.tokens import FG_FAINT
 from shared.config import CONFIG_DIR
 from shared.plugins import has_requirement
+import core.plugins as _core
 
 _PLUGINS_DIR = os.path.join(CONFIG_DIR, "plugins")
-_PLUGINS_INDEX_URL = "https://raw.githubusercontent.com/ramisotti13-eng/basecamp-plugins/main/plugins.json"
+_PLUGINS_INDEX_URL = _core.PLUGINS_INDEX_URL
 _REPO_BASE = "https://github.com/ramisotti13-eng/basecamp-plugins/tree/main/"
 
 # Type badge colors
@@ -41,13 +38,45 @@ _TYPE_COLORS = {
 
 
 def _version_tuple(s):
-    """Parse a dotted version like '1.2.3' into a sortable tuple.
-    Non-numeric parts become 0 so 'v1.2' parses the same as '1.2'."""
-    parts = []
-    for p in str(s or "").lstrip("v").split("."):
-        num = "".join(c for c in p if c.isdigit())
-        parts.append(int(num) if num else 0)
-    return tuple(parts) or (0,)
+    """Parse a dotted version like '1.2.3' into a sortable tuple."""
+    return _core.version_tuple(s)
+
+
+def fetch_plugin_index(timeout=8):
+    """The published plugins, from the index in the plugins repository.
+
+    Used by this screen and by the application's own check at start-up, which
+    runs whether or not this screen is ever opened (#103). The logic is the
+    core's; this name stays because the tests replace it."""
+    return _core.fetch_plugin_index(timeout)
+
+
+def updates_for(plugins, manifests):
+    """The published entries newer than what is installed, by id."""
+    return _core.updates_for(plugins, manifests)
+
+
+_home_short = _core.home_short
+_repo_branch_path = _core.repo_branch_path
+_plugin_dir_in = _core.plugin_dir_in
+
+
+def _download_repo(url):
+    """Fetch the repository a plugin URL points into, as one zip (core).
+    The tests replace this name."""
+    return _core.download_repo(url)
+
+
+class PanelNet:
+    """The plugin service's network, looked up in this module at call time so
+    that replacing fetch_plugin_index/_download_repo here (as the tests do)
+    takes effect."""
+
+    def fetch_index(self, timeout=8):
+        return fetch_plugin_index(timeout)
+
+    def download_repo(self, url):
+        return _download_repo(url)
 
 
 class PluginManagerPanel(ctk.CTkFrame):
@@ -64,6 +93,11 @@ class PluginManagerPanel(ctk.CTkFrame):
     def T(self, key, **kw):
         return self._app.T(key, **kw)
 
+    @property
+    def _host(self):
+        """The core's plugin service: everything that is not drawing."""
+        return self._app._plugins
+
     def _reg(self, widget, key, attr="text"):
         return self._app._reg(widget, key, attr)
 
@@ -74,6 +108,11 @@ class PluginManagerPanel(ctk.CTkFrame):
                 return pinfo
         return None
 
+    def _plugin_state(self, pid, info):
+        """off | bad | warn | info | ok, derived by the core's plugin service
+        (the index it holds is the one this screen last showed)."""
+        return self._host.status(pid)
+
     def _has_update(self, pid, installed_info):
         """Return the available pinfo dict if an update is published, else None."""
         avail = self._available_info(pid)
@@ -82,6 +121,18 @@ class PluginManagerPanel(ctk.CTkFrame):
         installed_ver = _version_tuple(installed_info.get("version", "0"))
         avail_ver     = _version_tuple(avail.get("version", "0"))
         return avail if avail_ver > installed_ver else None
+
+    def _published_older(self, pid, installed_info):
+        """The published pinfo when the installed copy claims a higher
+        version, else None. A version raised by hand, often left over from
+        when someone wrote the plugin themselves, hid every later update
+        without a word (#105)."""
+        avail = self._available_info(pid)
+        if not avail:
+            return None
+        installed_ver = _version_tuple(installed_info.get("version", "0"))
+        avail_ver     = _version_tuple(avail.get("version", "0"))
+        return avail if avail_ver < installed_ver else None
 
     # ── UI ────────────────────────────────────────────────────────────────────
 
@@ -110,6 +161,10 @@ class PluginManagerPanel(ctk.CTkFrame):
         self._count_lbl = ctk.CTkLabel(head, text="", font=(UI.FONT_FAMILY, 10),
                                        text_color=FG2)
         self._count_lbl.pack(side="right")
+        # Shown only while there is something to update (#103): one press for
+        # all of them, rather than selecting each plugin to find its button.
+        self._update_all_btn = UI.PrimaryButton(left, "", self._update_all,
+                                                height=UI.CTRL_H_SM)
 
         self._list_frame = ctk.CTkFrame(left, fg_color="transparent")
         self._list_frame.pack(fill="x")
@@ -222,6 +277,13 @@ class PluginManagerPanel(ctk.CTkFrame):
         active = sum(1 for p in manifests if pm.is_loaded(p))
         self._count_lbl.configure(
             text=self.T("pluginmgr_count", total=total, active=active))
+        pending = updates_for(self._available, manifests)
+        if pending and not getattr(self, "_updating_all", False):
+            self._update_all_btn.configure(
+                text=self.T("pluginmgr_update_all", n=len(pending)), state="normal")
+            self._update_all_btn.pack(fill="x", pady=(0, 6), before=self._list_frame)
+        elif not getattr(self, "_updating_all", False):
+            self._update_all_btn.pack_forget()
         if self._selected is None or self._selected[0] not in manifests:
             self._select(sorted(manifests)[0], True)
         else:
@@ -237,17 +299,10 @@ class PluginManagerPanel(ctk.CTkFrame):
         row.pack_propagate(False)
 
         if installed:
-            if pm.is_disabled(pid):
-                state = "off"
-            elif not pm.is_loaded(pid):
-                state = "bad"
-            elif any(not _has_module(m) for m in info.get("requires", []) or []):
-                state = "warn"
-            elif self._has_update(pid, info):
-                state = "info"
-            else:
-                state = "ok"
-            dot = UI.StatusDot(row, state="ok" if state == "info" else state,
+            state = self._plugin_state(pid, info)
+            # An update used to be worked out here and then drawn as the same
+            # green as everything else, so the list never showed it (#103).
+            dot = UI.StatusDot(row, state="update" if state == "info" else state,
                                size=7, bg=BG2 if selected else BG)
             dot.pack(side="left", padx=(8, 6))
             dot.bind("<Button-1>", lambda _e, p=pid: self._select(p, True))
@@ -265,8 +320,15 @@ class PluginManagerPanel(ctk.CTkFrame):
                             text_color=FG if selected else FG2, anchor="w")
         name.pack(side="left", fill="x", expand=True,
                   padx=(8 if not installed else 0, 4))
-        ver = ctk.CTkLabel(row, text=f"v{info.get('version', '')}",
-                           font=(UI.FONT_FAMILY, 9), text_color=FG_FAINT)
+        newer = self._has_update(pid, info) if installed else None
+        if newer:
+            ver = ctk.CTkLabel(row, text=self.T("pluginmgr_update_badge",
+                                                ver=newer.get("version", "")),
+                               font=(UI.FONT_FAMILY, 9, "bold"),
+                               text_color=UI.ACCENT)
+        else:
+            ver = ctk.CTkLabel(row, text=f"v{info.get('version', '')}",
+                               font=(UI.FONT_FAMILY, 9), text_color=FG_FAINT)
         ver.pack(side="right", padx=8)
         for w in (row, name, ver):
             w.bind("<Button-1>", lambda _e, p=pid, i=installed: self._select(p, i))
@@ -352,6 +414,25 @@ class PluginManagerPanel(ctk.CTkFrame):
                              lambda p=update_info: self._install_available(p),
                              width=130, height=UI.CTRL_H_SM).pack(side="right",
                                                                   padx=10, pady=6)
+        # Said here only, not in the sidebar or by Update all: someone working
+        # on their own copy raises its version on purpose and is not to be
+        # pressed to throw it away.
+        older = self._published_older(pid, info) if installed else None
+        if older:
+            box = ctk.CTkFrame(self._detail, fg_color=BG2, corner_radius=6,
+                               border_width=1, border_color=YLW)
+            box.pack(fill="x", pady=(10, 0))
+            ctk.CTkLabel(box, text=self.T("pluginmgr_newer_installed",
+                                          have=info.get("version", ""),
+                                          pub=older.get("version", "")),
+                         font=(UI.FONT_FAMILY, 11), text_color=FG, anchor="w",
+                         justify="left", wraplength=560).pack(fill="x", padx=10,
+                                                              pady=(8, 4))
+            UI.GhostButton(box, self.T("pluginmgr_install_published",
+                                       ver=older.get("version", "")),
+                           lambda p=older: self._install_available(p),
+                           width=150, height=UI.CTRL_H_SM).pack(anchor="w",
+                                                                padx=10, pady=(0, 8))
 
         body = ctk.CTkFrame(self._detail, fg_color="transparent")
         body.pack(fill="x", pady=(10, 0))
@@ -513,24 +594,14 @@ class PluginManagerPanel(ctk.CTkFrame):
     def _uninstall(self, pid):
         """Remove a plugin from the plugins directory."""
         # Disable first (remove from panels/switcher)
-        pm = self._app._plugin_manager
         if pid in self._app._panels:
             self._app._panels[pid].pack_forget()
             del self._app._panels[pid]
         if pid in self._app._plugin_sw_btns:
             self._app._plugin_sw_btns[pid].destroy()
             del self._app._plugin_sw_btns[pid]
-        pm.disable_plugin(pid)
-
-        # Delete plugin folder
-        plugin_path = os.path.join(_PLUGINS_DIR, pid)
-        if os.path.isdir(plugin_path):
-            shutil.rmtree(plugin_path)
-
-        # Remove from manager state
-        pm._manifests.pop(pid, None)
-        pm._instances.pop(pid, None)
-        pm._errors.pop(pid, None)
+        # Disables it, deletes the folder, forgets it.
+        self._host.uninstall(pid)
         self._expanded.discard(pid)
 
         self._restart_lbl.configure(text=self.T("pluginmgr_restart"))
@@ -547,10 +618,7 @@ class PluginManagerPanel(ctk.CTkFrame):
 
     def _do_fetch_available(self):
         try:
-            req = urllib.request.Request(_PLUGINS_INDEX_URL)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read())
-            plugins = data.get("plugins", [])
+            plugins = self._host.fetch_index()
             self.after(0, lambda: self._show_available(plugins))
         except Exception as e:
             # Bind e as a default — Python clears the `except` variable at block
@@ -572,8 +640,10 @@ class PluginManagerPanel(ctk.CTkFrame):
                          anchor="w").pack(fill="x", pady=4)
         for pinfo in rows:
             self._list_row(self._avail_list, pinfo["id"], pinfo, installed=False)
-        self._app._refresh_plugin_update_count() if hasattr(
-            self._app, "_refresh_plugin_update_count") else None
+        # The sidebar's count. This called a method by a name the application
+        # does not have, so the count never reached the sidebar (#103).
+        if hasattr(self._app, "_on_plugins_fetched"):
+            self._app._on_plugins_fetched(self._available)
         self._populate()
 
     def _show_available_error(self, err):
@@ -581,7 +651,7 @@ class PluginManagerPanel(ctk.CTkFrame):
         for w in self._avail_list.winfo_children():
             w.destroy()
         ctk.CTkLabel(
-            self._avail_list, text=f"Could not load plugins: {err}",
+            self._avail_list, text=self.T("pluginmgr_fetch_fail", err=err),
             font=(UI.FONT_FAMILY, 9), text_color=RED
         ).pack(pady=8)
 
@@ -603,6 +673,53 @@ class PluginManagerPanel(ctk.CTkFrame):
                          args=(url, pinfo), daemon=True).start()
 
     # ── Install logic ────────────────────────────────────────────────────────
+
+    def _update_all(self):
+        """Every installed plugin with a newer published version, from one
+        download per repository, put in place one after another (#103)."""
+        pending = updates_for(self._available, self._app._plugin_manager._manifests)
+        if not pending or getattr(self, "_updating_all", False):
+            return
+        self._updating_all = True
+        self._update_all_btn.configure(text=self.T("pluginmgr_installing"),
+                                       state="disabled")
+        host = self._host
+
+        def run():
+            prepared = host.download_updates(pending)
+            self.after(0, lambda: self._update_all_install(prepared))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _describe(self, err):
+        """An install problem as a sentence: "<plugin>: <what went wrong>".
+        The core gives a code and parameters; the words are chosen here."""
+        code = getattr(err, "code", "")
+        if code == "is_link":
+            return "%s: %s" % (err.label, self.T(
+                "pluginmgr_is_link", path=err.params["path"],
+                target=err.params["target"]))
+        if code == "other_copy":
+            return "%s: %s" % (err.label, self.T(
+                "pluginmgr_other_copy", path=err.params["path"]))
+        return str(err)
+
+    def _update_all_install(self, prepared):
+        """Put the downloaded plugins in place, one after another, and say
+        which could not be. Each install wrote its own line under the list
+        and a failed one wrote nothing at all, so an update that could not
+        replace a folder left the old version running without a word (#105)."""
+        installed, errors = self._host.install_prepared(prepared)
+        self._update_all_done([self._describe(e) for e in errors], installed)
+
+    def _update_all_done(self, failed, installed=0):
+        self._updating_all = False
+        if failed:
+            text = self.T("pluginmgr_install_fail", err="; ".join(failed))
+            if installed:
+                text = self.T("pluginmgr_install_ok") + "\n" + text
+            self._restart_lbl.configure(text=text)
+        self._populate()
 
     def _browse_folder(self):
         from tkinter import filedialog
@@ -630,106 +747,48 @@ class PluginManagerPanel(ctk.CTkFrame):
                 text_color=RED)
 
     def _install_from_folder(self, src, from_browser=False):
+        """Put the plugin in folder `src` in place of the installed one.
+
+        Returns None once it is the copy that runs, otherwise what went wrong,
+        beginning with the plugin's name. From the Plugins list (Install,
+        Update, Update all) that went nowhere, so an update that could not
+        remove the old folder (a link to someone's own checkout, files they
+        may not delete) left the old version running without a word (#105).
+        """
         try:
-            manifest_path = os.path.join(src, "plugin.json")
-            if not os.path.isfile(manifest_path):
-                msg = self.T("pluginmgr_install_fail", err="No plugin.json found")
-                if not from_browser:
-                    self._install_status.configure(text=msg, text_color=RED)
-                    self._install_btn.configure(state="normal")
-                return False
-
-            with open(manifest_path) as f:
-                manifest = json.load(f)
-            pid = manifest.get("id", "")
-            if not pid:
-                msg = self.T("pluginmgr_install_fail", err="No id in plugin.json")
-                if not from_browser:
-                    self._install_status.configure(text=msg, text_color=RED)
-                    self._install_btn.configure(state="normal")
-                return False
-
-            dest = os.path.join(_PLUGINS_DIR, pid)
-            if os.path.exists(dest):
-                shutil.rmtree(dest)
-
-            shutil.copytree(src, dest)
-            cache = os.path.join(dest, "__pycache__")
-            if os.path.isdir(cache):
-                shutil.rmtree(cache)
-
-            self._restart_lbl.configure(text=self.T("pluginmgr_install_ok"))
-            if not from_browser:
-                self._install_status.configure(
-                    text=self.T("pluginmgr_install_ok"), text_color=GRN)
+            self._host.install_from_folder(src)
+        except _core.PluginInstallError as e:
+            err = self._describe(e)
+            msg = self.T("pluginmgr_install_fail", err=err)
+            if from_browser:
+                self._restart_lbl.configure(text=msg)
+            else:
+                self._install_status.configure(text=msg, text_color=RED)
                 self._install_btn.configure(state="normal")
-
-            self._app._plugin_manager.discover()
-            self._populate()
-            # Refresh available list to show "Installed"
+            # Rebuilt, so that a button left at "..." is a button again.
             self._show_available(self._available)
-            return True
+            return err
 
-        except Exception as e:
-            if not from_browser:
-                self._install_status.configure(
-                    text=self.T("pluginmgr_install_fail", err=str(e)),
-                    text_color=RED)
-                self._install_btn.configure(state="normal")
-            return False
+        self._restart_lbl.configure(text=self.T("pluginmgr_install_ok"))
+        if not from_browser:
+            self._install_status.configure(
+                text=self.T("pluginmgr_install_ok"), text_color=GRN)
+            self._install_btn.configure(state="normal")
+        # Refresh available list to show "Installed"
+        self._show_available(self._available)
+        return None
 
     def _install_from_github(self, url, pinfo=None):
         try:
-            url = url.rstrip("/")
-            parts = url.split("github.com/", 1)[1].split("/")
-            owner = parts[0]
-            repo = parts[1] if len(parts) > 1 else ""
-            branch = "main"
-            subpath = ""
-
-            if len(parts) > 3 and parts[2] == "tree":
-                branch = parts[3]
-                subpath = "/".join(parts[4:]) if len(parts) > 4 else ""
-
-            zip_url = f"https://github.com/{owner}/{repo}/archive/refs/heads/{branch}.zip"
-            tmp = tempfile.mkdtemp()
-            zip_path = os.path.join(tmp, "repo.zip")
-
-            req = urllib.request.Request(zip_url)
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                with open(zip_path, "wb") as f:
-                    f.write(resp.read())
-
-            with zipfile.ZipFile(zip_path) as zf:
-                zf.extractall(tmp)
-
-            extracted_root = os.path.join(tmp, f"{repo}-{branch}")
-            if subpath:
-                plugin_dir = os.path.join(extracted_root, subpath)
-            else:
-                if os.path.isfile(os.path.join(extracted_root, "plugin.json")):
-                    plugin_dir = extracted_root
-                else:
-                    plugin_dir = None
-                    for d in os.listdir(extracted_root):
-                        candidate = os.path.join(extracted_root, d)
-                        if os.path.isdir(candidate) and os.path.isfile(
-                                os.path.join(candidate, "plugin.json")):
-                            plugin_dir = candidate
-                            break
-                    if not plugin_dir:
-                        raise FileNotFoundError("No plugin.json found in repository")
-
+            tmp, plugin_dir = self._host.fetch_plugin(url)
             from_browser = pinfo is not None
-            self.after(0, lambda: self._install_from_folder(plugin_dir, from_browser))
 
-            def _cleanup():
+            def install():
                 try:
+                    self._install_from_folder(plugin_dir, from_browser)
+                finally:
                     shutil.rmtree(tmp, ignore_errors=True)
-                except Exception:
-                    pass
-            self.after(5000, _cleanup)
-
+            self.after(0, install)
         except Exception as e:
             # Bind e as a default (see note above) so the deferred lambda keeps it.
             self.after(0, lambda e=e: self._on_github_fail(str(e), pinfo))
